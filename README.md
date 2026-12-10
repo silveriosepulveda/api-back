@@ -25,6 +25,20 @@ $classeGeral = new ClasseGeral();
 // Call methods on the $classeGeral instance
 ```
 
+## Optional authentication / authorization policy
+
+By default, `api-back` does **not** enforce authentication or permissions, preserving compatibility with existing systems.
+
+A project can optionally create:
+
+```text
+api/backLocal/authPolicy.php
+```
+
+The middleware loads that file only when it exists. It can define public routes, session enforcement, and per-project authorization. Projects without the file keep the old behavior.
+
+See [docs/auth-policy.md](docs/auth-policy.md) for the contract, example, `classeGeral` guidance and rollout steps.
+
 ## Contributing
 
 If you would like to contribute to this project, please fork the repository and submit a pull request. 

@@ -100,7 +100,7 @@ $__corsOrigin = corsAllowedOrigin();
 header('Access-Control-Allow-Origin: ' . $__corsOrigin);
 // Lista explícita (não '*'): '*' não funciona como curinga em preflight COM credentials.
 // Inclui X-Session-Id (sessão via header, usada pelo frontend em dev direto).
-header('Access-Control-Allow-Headers: X-API-KEY, Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Session-Id, Access-Control-Request-Method, Access-Control-Request-Headers');
+header('Access-Control-Allow-Headers: X-API-KEY, Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Session-Id, X-App-Token, Access-Control-Request-Method, Access-Control-Request-Headers');
 header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, PATCH, OPTIONS');
 if ($__corsOrigin !== '*') {
     header('Access-Control-Allow-Credentials: true');
@@ -188,7 +188,7 @@ $app->add(middleware: function (Request $request, $handler) {
     $__corsOrigin = corsAllowedOrigin();
     $__corsHeaders = [
         'Access-Control-Allow-Origin' => $__corsOrigin,
-        'Access-Control-Allow-Headers' => 'X-API-KEY, Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Session-Id, Access-Control-Request-Method, Access-Control-Request-Headers',
+        'Access-Control-Allow-Headers' => 'X-API-KEY, Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Session-Id, X-App-Token, Access-Control-Request-Method, Access-Control-Request-Headers',
         'Access-Control-Allow-Methods' => 'GET, POST, PUT, DELETE, PATCH, OPTIONS',
     ];
     if ($__corsOrigin !== '*') {
@@ -213,7 +213,18 @@ $app->add(middleware: function (Request $request, $handler) {
 
 $secretKey = 'rYCBLhvichk%WPjM%ayW9x7Uv^pQUqRBY#%vpur9!2e9^Y3JYo';
 
-$authMiddleware = function (Request $request, $handler) use ($secretKey, $app) {
+// Política opcional do projeto. Sem este arquivo, api-back mantém o
+// comportamento genérico anterior (nenhum 401/403 adicional).
+$authPolicy = null;
+$authPolicyFile = $caminho . 'api/backLocal/authPolicy.php';
+if (is_file($authPolicyFile)) {
+    $policyRetorno = require $authPolicyFile;
+    if (is_array($policyRetorno)) {
+        $authPolicy = $policyRetorno;
+    }
+}
+
+$authMiddleware = function (Request $request, $handler) use ($secretKey, $app, $authPolicy) {
     $sessionId = $request->getHeaderLine('x-session-id');
 
     // Fallback p/ navegações sem header (ex.: window.open de exports):
@@ -227,6 +238,66 @@ $authMiddleware = function (Request $request, $handler) use ($secretKey, $app) {
         session_id($sessionId);
     }
     @session_start();
+
+    $authEnforce = is_array($authPolicy) && !empty($authPolicy['authEnforce']);
+    $permissionEnforce = is_array($authPolicy) && !empty($authPolicy['permissionEnforce']);
+    $permissionLog = is_array($authPolicy) && !empty($authPolicy['permissionLog']);
+    $rotaPublica = is_array($authPolicy) && is_callable($authPolicy['rotaPublica'] ?? null)
+        ? $authPolicy['rotaPublica']
+        : null;
+
+    $path = $request->getUri()->getPath();
+    $publica = $rotaPublica !== null && $rotaPublica($path);
+    $metodo = strtoupper($request->getMethod());
+
+    if (($authEnforce || $permissionEnforce || $permissionLog) && $metodo !== 'OPTIONS' && !$publica) {
+        $sid = session_id();
+        $usuario = $_SESSION[$sid]['usuario'] ?? null;
+        if (!is_array($usuario)
+            || empty($usuario['chave_cadastro'])
+            || (($usuario['disponivel'] ?? 'S') !== 'S')
+        ) {
+            if ($authEnforce || $permissionEnforce) {
+                $response = $app->getResponseFactory()->createResponse(401);
+                $response->getBody()->write(json_encode([
+                    'erro' => 'Sessão inválida ou expirada.',
+                ], JSON_UNESCAPED_UNICODE));
+                return $response->withHeader('Content-Type', 'application/json; charset=utf-8');
+            }
+        } elseif ($permissionEnforce || $permissionLog) {
+            $autorizar = $authPolicy['autorizar'] ?? null;
+            if (is_callable($autorizar)) {
+                $menusSessao = $_SESSION[$sid]['menus'] ?? [];
+                $contexto = [
+                    'path' => $path,
+                    'method' => $metodo,
+                    'get' => $_GET,
+                    'post' => $_POST,
+                ];
+                if (!$autorizar(
+                    $path,
+                    $usuario,
+                    is_array($menusSessao) ? $menusSessao : [],
+                    $contexto
+                )) {
+                    if ($permissionLog && !$permissionEnforce) {
+                        error_log(sprintf(
+                            '[authPolicy] deny-would usuario=%s path=%s metodo=%s',
+                            (string)$usuario['chave_cadastro'],
+                            $path,
+                            $metodo
+                        ));
+                    } else {
+                        $response = $app->getResponseFactory()->createResponse(403);
+                        $response->getBody()->write(json_encode([
+                            'erro' => 'Usuário sem permissão para esta operação.',
+                        ], JSON_UNESCAPED_UNICODE));
+                        return $response->withHeader('Content-Type', 'application/json; charset=utf-8');
+                    }
+                }
+            }
+        }
+    }
 
     return $handler->handle($request);
 };
@@ -257,7 +328,7 @@ $errorMiddleware->setDefaultErrorHandler(function (
     return $response
         ->withHeader('Content-Type', 'application/json; charset=utf-8')
         ->withHeader('Access-Control-Allow-Origin', $corsOrigin)
-        ->withHeader('Access-Control-Allow-Headers', 'X-API-KEY, Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Session-Id, Access-Control-Request-Method, Access-Control-Request-Headers')
+        ->withHeader('Access-Control-Allow-Headers', 'X-API-KEY, Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Session-Id, X-App-Token, Access-Control-Request-Method, Access-Control-Request-Headers')
         ->withHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
 });
 
@@ -483,6 +554,20 @@ $app->post('/{API}/{tabela}/{funcao_executar}', function (Request $request, Resp
         $retorno = $classe->$funcaoExecutar($parametros);
         $response->getBody()->write($retorno);
     }
+    return $response;
+})->add($authMiddleware);
+
+$app->get('/appPlayers/appPlayers/{funcao_executar}', function (Request $request, Response $response, $args) {
+    $funcaoExecutar = $args['funcao_executar'];
+
+    global $caminho;
+
+    continuar();
+    $_SESSION[session_id()]['caminhoApiLocal'] = $caminho;
+    require_once $caminho . 'api/backLocal/appPlayers.class.php';
+    $classe = new appPlayers();
+    $parametros = $request->getQueryParams();
+    $response->getBody()->write((string)($classe->$funcaoExecutar($parametros) ?? ''));
     return $response;
 })->add($authMiddleware);
 
